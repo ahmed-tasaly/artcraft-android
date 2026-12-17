@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
@@ -12,6 +13,7 @@ import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -206,13 +208,14 @@ final class Updater {
     }
 
     private void installApk(File apk, String appId) {
-        if (!activity.getPackageManager().canRequestPackageInstalls()) {
+        if (!canRequestInstalls()) {
             prefs().edit().putBoolean("awaiting-permission-" + appId, true).apply();
             toast("Allow ArtCraft Launcher to install apps, then come back to finish.");
             activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + activity.getPackageName())));
             return;
         }
+        registerReceiver();
         net.execute(() -> {
             try {
                 PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
@@ -230,7 +233,6 @@ final class Updater {
                         }
                         session.fsync(out);
                     }
-                    main.post(this::registerReceiver);
                     Intent status = new Intent(INSTALL_ACTION).setPackage(activity.getPackageName());
                     // The package installer fills the status extras, so this pending intent must
                     // stay mutable.
@@ -245,12 +247,22 @@ final class Updater {
     }
 
     void resumePendingInstalls() {
+        // A confirmation dispatched while backgrounded was silently blocked (Android
+        // background activity launch rules); dispatch the stored one now that we are back.
+        // One already dispatched in the foreground is showing: dispatching again would
+        // stack a duplicate prompt for the same session.
+        if (pendingConfirmation != null && !pendingConfirmationDispatched && isSystemInstallerIntent(pendingConfirmation)) {
+            ALogger.i(TAG, "resumePendingInstalls dispatching stored install confirmation");
+            dispatchConfirmation(pendingConfirmation);
+        }
         // The launcher asked to install an app while the "install unknown apps" permission was
         // missing: the user may have granted it while away. The bridge request is still open
         // (installApkFile did not answer), so either start the install now and answer with its
         // result, or—back without granting—answer "permission" instead of leaving Rust waiting.
         if (pendingApk != null) {
-            if (activity.getPackageManager().canRequestPackageInstalls()) {
+            boolean granted = canRequestInstalls();
+            ALogger.i(TAG, "resumePendingInstalls pending=" + pendingApk + " granted=" + granted);
+            if (granted) {
                 startAppInstall();
             } else {
                 pendingApk = null;
@@ -263,7 +275,7 @@ final class Updater {
         for (File apk : apks) {
             String appId = apk.getName().replace(".apk", "");
             if (prefs().getBoolean("awaiting-permission-" + appId, false)
-                    && activity.getPackageManager().canRequestPackageInstalls()) {
+                    && canRequestInstalls()) {
                 prefs().edit().putBoolean("awaiting-permission-" + appId, false).apply();
                 installApk(apk, appId);
             }
@@ -279,6 +291,31 @@ final class Updater {
     private String pendingPkg;
     /** The bridge request to answer when the install ends; -1 once answered. */
     private long pendingBridgeId = -1;
+    /**
+     * The system installer's confirmation awaiting the user. Kept so returning to the
+     * launcher can re-dispatch it: a confirmation started from the status broadcast while
+     * the launcher is backgrounded is silently blocked by Android (background activity
+     * launch rules), which would otherwise strand the pending install session.
+     */
+    private Intent pendingConfirmation;
+    /**
+     * Whether the stored confirmation was already started while the launcher was in the
+     * foreground. A dispatch from the background may have been silently BAL-blocked, so only
+     * an undispatched confirmation is re-dispatched on resume—re-dispatching one that is
+     * already showing stacks a duplicate prompt for the same session (the prompt "reappears"
+     * after the first copy is confirmed).
+     */
+    private boolean pendingConfirmationDispatched;
+
+    /**
+     * Whether this app may request installs. The check only exists on API 26+; before that,
+     * installing from unknown sources needs no per-app permission (and calling it there would
+     * fail to link, killing the bridge poll thread with an Error the catch block cannot catch).
+     */
+    private boolean canRequestInstalls() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                || activity.getPackageManager().canRequestPackageInstalls();
+    }
 
     /**
      * Installs a downloaded APK and answers the bridge request {@code bridgeId} when the system
@@ -291,7 +328,9 @@ final class Updater {
         pendingApk = apkPath;
         pendingPkg = packageName;
         pendingBridgeId = bridgeId;
-        if (!activity.getPackageManager().canRequestPackageInstalls()) {
+        ALogger.i(TAG, "installApkFile pkg=" + packageName + " apk=" + apkPath + " bridgeId=" + bridgeId + " canRequest=" + canRequestInstalls());
+        if (!canRequestInstalls()) {
+            ALogger.i(TAG, "installApkFile: unknown-apps permission missing, opening Settings");
             toast("Allow ArtCraft Launcher to install apps, then come back to finish.");
             activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + activity.getPackageName())));
@@ -310,6 +349,13 @@ final class Updater {
             answerBridge(false, "the downloaded file is gone");
             return;
         }
+        ALogger.i(TAG, "install session starting pkg=" + packageName + " apk=" + apkPath);
+        // Registered here, synchronously (startAppInstall's callers are on the main thread),
+        // before the session is committed below. Posting the registration from the worker
+        // thread raced the installer's first status broadcast; a broadcast that arrives
+        // before its receiver exists is lost for good—no prompt, and the waiting bridge
+        // request only ends on its timeout.
+        registerAppReceiver();
         net.execute(() -> {
             try {
                 File apk = new File(apkPath);
@@ -329,18 +375,161 @@ final class Updater {
                         }
                         session.fsync(out);
                     }
-                    main.post(this::registerAppReceiver);
                     Intent status = new Intent(APP_INSTALL_ACTION).setPackage(activity.getPackageName());
                     // The package installer fills the status extras, so this pending intent must
                     // stay mutable.
                     int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
                     session.commit(PendingIntent.getBroadcast(activity, id, status, flags).getIntentSender()); // mobsf-ignore: android_pending_intent_not_immutable
+                    ALogger.i(TAG, "install session committed pkg=" + packageName + " session=" + id);
                 }
             } catch (Exception e) {
                 ALogger.w(TAG, "app install " + packageName, e);
                 main.post(() -> answerBridge(false, "failed: " + e.getMessage()));
             }
         });
+    }
+
+    /**
+     * True only for an explicit intent addressed to a known system package-installer
+     * component. The install-status receivers are NOT_EXPORTED and their status
+     * PendingIntents are package-targeted at this app, so the confirmation intent in
+     * EXTRA_INTENT can only have been supplied by the PackageInstaller session owner;
+     * this allowlist keeps it that way even if a future change loosens the receiver.
+     */
+    private static boolean isSystemInstallerIntent(Intent intent) {
+        ComponentName component = intent.getComponent();
+        if (component == null) {
+            return false;
+        }
+        String pkg = component.getPackageName();
+        return "com.android.packageinstaller".equals(pkg)
+                || "com.google.android.packageinstaller".equals(pkg)
+                || "com.miui.packageinstaller".equals(pkg)
+                || "com.samsung.android.packageinstaller".equals(pkg)
+                || "com.hihonor.packageinstaller".equals(pkg)
+                || "com.huawei.packageinstaller".equals(pkg)
+                || pkg.endsWith(".packageinstaller")
+                || pkg.endsWith(".packageviewer");
+    }
+
+    /** Rebuilds the validated confirmation as a fresh explicit intent instead of forwarding the received one. */
+    private static boolean startInstallerConfirmation(Context context, Intent confirm) {
+        Intent safe = new Intent();
+        safe.setComponent(confirm.getComponent());
+        safe.setAction(confirm.getAction());
+        if (confirm.getExtras() != null) {
+            safe.putExtras(confirm.getExtras());
+        }
+        safe.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            context.startActivity(safe);
+            return true;
+        } catch (Exception e) {
+            // ActivityNotFound for a guessed component, SecurityException from the
+            // installer: the confirmation stays stored for the next foreground dispatch.
+            ALogger.w(TAG, "install confirmation start failed component=" + safe.getComponent(), e);
+            return false;
+        }
+    }
+
+    /**
+     * Starts the stored confirmation, remembering a foreground dispatch so resume does not
+     * stack a second prompt for the same session on top of the one already showing. A
+     * background dispatch may have been silently BAL-blocked, so it stays undispatched and
+     * is retried on the next resume.
+     */
+    private void dispatchConfirmation(Intent confirm) {
+        boolean foreground = activity.hasWindowFocus();
+        if (startInstallerConfirmation(activity, confirm) && foreground) {
+            pendingConfirmationDispatched = true;
+        }
+    }
+
+    /**
+     * The installer's confirmation intent for a STATUS_PENDING_USER_ACTION broadcast:
+     * EXTRA_INTENT when the installer supplies it, otherwise one rebuilt for the system
+     * installer's CONFIRM_INSTALL activity from the status extras' session id (some OEM
+     * installers send the status without EXTRA_INTENT). The status extras are logged so a
+     * rejection can be diagnosed from the app log.
+     */
+    private static Intent resolveConfirmationIntent(Context context, Intent statusIntent) {
+        Bundle extras = statusIntent.getExtras();
+        ALogger.i(TAG, "pending user action extras=" + (extras == null ? "null" : extras.keySet().toString())
+                + " session=" + statusIntent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1));
+        Intent confirm = null;
+        if (extras != null) {
+            // The key is present on the installers that omit a usable EXTRA_INTENT through
+            // the legacy getter (it returns null for this extra on current Android), so ask
+            // the Bundle itself, typed, before falling back to the deprecated getter.
+            try {
+                Object raw = extras.get(Intent.EXTRA_INTENT);
+                ALogger.i(TAG, "pending user action EXTRA_INTENT raw="
+                        + (raw == null ? "null" : raw.getClass().getName()));
+                if (raw instanceof Intent) {
+                    confirm = (Intent) raw;
+                }
+            } catch (Exception e) {
+                ALogger.w(TAG, "pending user action extras read failed", e);
+            }
+            if (confirm == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    confirm = extras.getParcelable(Intent.EXTRA_INTENT, Intent.class);
+                } catch (Exception e) {
+                    ALogger.w(TAG, "pending user action typed read failed", e);
+                }
+            }
+        }
+        if (confirm == null) {
+            confirm = statusIntent.getParcelableExtra(Intent.EXTRA_INTENT);
+        }
+        if (confirm != null) {
+            ALogger.i(TAG, "confirmation intent action=" + confirm.getAction()
+                    + " data=" + confirm.getData() + " component=" + confirm.getComponent());
+            if (confirm.getComponent() == null) {
+                // Some installers (MIUI) send an implicit confirmation intent. Resolve it
+                // and make it explicit, so the allowlist check in the caller applies to the
+                // component that will actually run.
+                try {
+                    android.content.pm.ResolveInfo info =
+                            context.getPackageManager().resolveActivity(confirm, 0);
+                    if (info != null) {
+                        ComponentName component = new ComponentName(
+                                info.activityInfo.packageName, info.activityInfo.name);
+                        if (isSystemInstallerIntent(new Intent().setComponent(component))) {
+                            confirm.setComponent(component);
+                            ALogger.i(TAG, "confirmation implicit resolved component=" + component);
+                        }
+                    }
+                } catch (Exception e) {
+                    ALogger.w(TAG, "confirmation resolve failed", e);
+                }
+            }
+            return confirm;
+        }
+        int sessionId = statusIntent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
+        if (sessionId < 0) {
+            return null;
+        }
+        try {
+            Intent probe = new Intent("android.content.pm.action.CONFIRM_INSTALL");
+            for (android.content.pm.ResolveInfo info :
+                    context.getPackageManager().queryIntentActivities(probe, 0)) {
+                ComponentName component =
+                        new ComponentName(info.activityInfo.packageName, info.activityInfo.name);
+                if (isSystemInstallerIntent(new Intent().setComponent(component))) {
+                    Intent fallback = new Intent("android.content.pm.action.CONFIRM_INSTALL");
+                    fallback.setComponent(component);
+                    fallback.putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId);
+                    fallback.putExtra("android.content.pm.extra.INSTALLER_PACKAGE_NAME",
+                            context.getPackageName());
+                    ALogger.i(TAG, "confirmation fallback component=" + component);
+                    return fallback;
+                }
+            }
+        } catch (Exception e) {
+            ALogger.w(TAG, "confirmation fallback failed", e);
+        }
+        return null;
     }
 
     private void registerAppReceiver() {
@@ -352,27 +541,34 @@ final class Updater {
             @Override
             public void onReceive(Context context, Intent intent) {
                 int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                String statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                ALogger.i(TAG, "install status received status=" + status + " msg=" + statusMessage);
                 if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                    Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                    Intent confirm = resolveConfirmationIntent(context, intent);
                     // Only ever re-dispatch the system installer's own confirmation intent:
                     // explicit, for a package-installer component, never an implicit intent
                     // another app could have supplied through the broadcast.
-                    if (confirm != null
-                            && confirm.getComponent() != null
-                            && ("com.android.packageinstaller".equals(confirm.getComponent().getPackageName())
-                                    || confirm.getComponent().getPackageName().contains("packageinstaller")
-                                    || confirm.getComponent().getPackageName().contains("packageviewer"))) {
-                        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        // The component above is checked to be the system package installer
-                        // before this explicit intent is sent.
-                        // nosemgrep: android_intent_redirection
-                        context.startActivity(confirm);
+                    if (confirm != null && isSystemInstallerIntent(confirm)) {
+                        ALogger.i(TAG, "install confirmation component=" + confirm.getComponent());
+                        pendingConfirmation = confirm;
+                        pendingConfirmationDispatched = false;
+                        dispatchConfirmation(confirm);
+                    } else {
+                        ALogger.w(TAG, "install confirmation intent rejected: "
+                                + (confirm == null ? "null" : "component=" + confirm.getComponent()
+                                        + " action=" + confirm.getAction()));
                     }
                 } else if (status == PackageInstaller.STATUS_SUCCESS) {
+                    pendingConfirmation = null;
+                    pendingConfirmationDispatched = false;
                     answerBridge(true, null);
                 } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+                    pendingConfirmation = null;
+                    pendingConfirmationDispatched = false;
                     answerBridge(false, "aborted");
                 } else {
+                    pendingConfirmation = null;
+                    pendingConfirmationDispatched = false;
                     String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
                     if (isSignatureMismatch(status, msg)) {
                         answerBridge(false, "signature_mismatch");
@@ -569,6 +765,8 @@ final class Updater {
                 .setNegativeButton("Cancel", (d, w) -> { d.dismiss(); ALogger.i(TAG, "launcher update download cancelled (button " + w + ")"); cancelled[0] = true; })
                 .show();
         busy = true;
+        // Keep downloading (and the bridge polling behind it) alive in the background.
+        DownloadService.start(activity);
         net.execute(() -> {
             File apk = new File(activity.getCacheDir(), "launcher-update.apk");
             String error = null;
@@ -614,25 +812,29 @@ final class Updater {
                 busy = false;
                 dialog.dismiss();
                 if (cancelled[0]) {
+                    DownloadService.stop(activity);
                     return;
                 }
                 if (failed != null) {
+                    DownloadService.stop(activity);
                     toast("The update couldn't be downloaded: " + failed);
                     return;
                 }
                 installLauncherApk(apk);
+                DownloadService.stop(activity);
             });
         });
     }
 
     private void installLauncherApk(File apk) {
-        if (!activity.getPackageManager().canRequestPackageInstalls()) {
+        if (!canRequestInstalls()) {
             prefs().edit().putBoolean("awaiting-permission-launcher", true).apply();
             toast("Allow ArtCraft Launcher to install apps, then come back to finish the update.");
             activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + activity.getPackageName())));
             return;
         }
+        registerReceiver();
         net.execute(() -> {
             try {
                 PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
@@ -651,7 +853,6 @@ final class Updater {
                         }
                         session.fsync(out);
                     }
-                    main.post(this::registerReceiver);
                     Intent status = new Intent(INSTALL_ACTION).setPackage(activity.getPackageName());
                     // The package installer fills the status extras, so this pending intent must
                     // stay mutable.
@@ -674,23 +875,26 @@ final class Updater {
             @Override
             public void onReceive(Context context, Intent intent) {
                 int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                String statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                ALogger.i(TAG, "install status received status=" + status + " msg=" + statusMessage);
                 if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                    Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                    Intent confirm = resolveConfirmationIntent(context, intent);
                     // Only ever re-dispatch the system installer's own confirmation intent:
                     // explicit, for a package-installer component, never an implicit intent
                     // another app could have supplied through the broadcast.
-                    if (confirm != null
-                            && confirm.getComponent() != null
-                            && ("com.android.packageinstaller".equals(confirm.getComponent().getPackageName())
-                                    || confirm.getComponent().getPackageName().contains("packageinstaller")
-                                    || confirm.getComponent().getPackageName().contains("packageviewer"))) {
-                        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        // The component above is checked to be the system package installer
-                        // before this explicit intent is sent.
-                        // nosemgrep: android_intent_redirection
-                        context.startActivity(confirm);
+                    if (confirm != null && isSystemInstallerIntent(confirm)) {
+                        ALogger.i(TAG, "install confirmation component=" + confirm.getComponent());
+                        pendingConfirmation = confirm;
+                        pendingConfirmationDispatched = false;
+                        dispatchConfirmation(confirm);
+                    } else {
+                        ALogger.w(TAG, "install confirmation intent rejected: "
+                                + (confirm == null ? "null" : "component=" + confirm.getComponent()
+                                        + " action=" + confirm.getAction()));
                     }
                 } else if (status != PackageInstaller.STATUS_SUCCESS) {
+                    pendingConfirmation = null;
+                    pendingConfirmationDispatched = false;
                     String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
                     ALogger.w(TAG, "install: " + status + " " + msg);
                     if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
@@ -698,6 +902,9 @@ final class Updater {
                                 ? "The update is signed with a different key: uninstall and install by hand."
                                 : "Install failed" + (msg == null ? "." : ": " + msg), Toast.LENGTH_LONG).show();
                     }
+                } else {
+                    pendingConfirmation = null;
+                    pendingConfirmationDispatched = false;
                 }
             }
         }, new IntentFilter(INSTALL_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED);

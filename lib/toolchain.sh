@@ -8,7 +8,7 @@ command -v say >/dev/null 2>&1 || say() { echo "==> $*"; }
 # Apps whose launcher (adapter or builder-generated) ships a Java Storage Access Framework Activity.
 # Kept here in addition to the manifest check below so bridge verification covers the very first
 # build too, before the launcher has been generated. Keep in sync with SAF_RECIPES in this file.
-SAF_APPS=" designcraft deckcraft gridcraft wordcraft lightcraft effectcraft filmcraft cadcraft soundcraft pdfcraft figcraft subcraft solidcraft materialcraft texturecraft notecraft diagramcraft paintcraft bimcraft tracedraw picassosuite capsulecraft humanmotioncraft rustgis earthcraft mapcraft prowave transit anicraft coimanide pcbcraft fieldcraft papercraft ferrite pixelcraft clothcraft "
+SAF_APPS=" designcraft deckcraft gridcraft wordcraft lightcraft effectcraft filmcraft cadcraft soundcraft pdfcraft figcraft subcraft solidcraft materialcraft texturecraft notecraft diagramcraft paintcraft bimcraft tracedraw picassosuite capsulecraft humanmotioncraft rustgis earthcraft mapcraft prowave transit anicraft coiman-tablet coiman-mobile rscode pcbcraft fieldcraft papercraft ferrite pixelcraft clothcraft "
 needs_saf() {
     [[ " $SAF_APPS " == *" $1 "* ]]
 }
@@ -262,6 +262,23 @@ PY
 }
 
 
+# RSCode's libghostty-vt-sys build script shells out to zig (0.17.x). Fetch it once into
+# the builder cache when the app needs it.
+ensure_zig_for_rscode() {
+    local dir="$ROOT/.cache/zig-0.17.1" url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
+    if [[ ! -x "$dir/zig" ]]; then
+        echo "Fetching Zig 0.17.1 (libghostty-vt build)..."
+        mkdir -p "$ROOT/.cache"
+        local tmp="$ROOT/.cache/zig-dl"
+        rm -rf "$tmp"; mkdir -p "$tmp"
+        curl -fsSL "$url" -o "$tmp/zig.tar.xz" || fail "could not download Zig 0.17.1 from $url"
+        tar -xJf "$tmp/zig.tar.xz" -C "$tmp" || fail "could not extract Zig 0.17.1"
+        rm -rf "$dir"; mv "$tmp/zig-x86_64-linux-0.17.1" "$dir"
+    fi
+    export PATH="$dir:$PATH"
+    echo "Zig: $(zig version)"
+}
+
 init_toolchain() {
     check_cargo_ndk
     say 2 "Finding Android SDK and NDK (the builder's own SDK lives in $ROOT/android-sdk)..."
@@ -289,6 +306,19 @@ init_toolchain() {
     NDK_TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
     [[ -d "$NDK_TOOLCHAIN" ]] || NDK_TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
     export PATH="$NDK_TOOLCHAIN:$SDK/platform-tools:$SDK/build-tools/$BUILD_TOOLS:$PATH"
+    if [[ "$APP" == "rscode" ]]; then
+        ensure_zig_for_rscode
+        # RSCode's rust-toolchain.toml pins 1.100.0 (gpui_macros trim_prefix, gpui's
+        # DropGuard): the default stable may be older. Install/select it explicitly.
+        if command -v rustup >/dev/null 2>&1; then
+            if ! rustup toolchain list 2>/dev/null | grep -q '^1\.100\.0'; then
+                echo "Installing Rust 1.100.0 toolchain for RSCode..."
+                rustup toolchain install 1.100.0 --profile minimal --target aarch64-linux-android || fail "could not install Rust 1.100.0 toolchain"
+            fi
+            export RUSTUP_TOOLCHAIN="1.100.0"
+            echo "Rust toolchain: $(rustc --version)"
+        fi
+    fi
     echo "SDK: $SDK"
     echo "Platform: android-$TARGET_SDK"
     echo "Build Tools: $BUILD_TOOLS"

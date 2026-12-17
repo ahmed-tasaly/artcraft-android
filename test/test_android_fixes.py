@@ -291,7 +291,7 @@ class TestAppCrashes(unittest.TestCase):
         persist = text.split('if wordcraft_settings and not wordcraft_islahi_recipe:\n    PERSIST_RECIPES["wordcraft"] = {', 1)[1].split("\n\n", 1)[0]
         self.assertNotIn('"ui.json"', persist)
         self.assertIn("let _ = save_wordcraft_settings(inner.prefs());", persist)
-        self.assertIn('del UI_SCALE_BOOTSTRAP["wordcraft"]', persist)
+        self.assertIn('UI_SCALE_BOOTSTRAP.pop("wordcraft", None)', persist)
         # Any size saved before #247 (chosen while it had no effect) goes back to Auto, once, and
         # the marker is written only after that reset is saved.
         self.assertIn("let before_247 = !WORDCRAFT_SETTINGS_FROM_FILE.load(", persist)
@@ -301,7 +301,7 @@ class TestAppCrashes(unittest.TestCase):
         marker = persist.index('if saved {\n            persist_write(dir, "wordcraft_interface_size", b"auto");')
         self.assertLess(reset, marker)
         # The density probe's only caller was the bootstrap, so it is left out with it.
-        self.assertIn('platform.index("fn device_is_high_density(", _start)', text)
+        self.assertNotIn("device_is_high_density", persist)
         self.assertIn('persist_env_call += "    wordcraft_system_language(&android_app);\\n"', text)
         self.assertIn('"settings"] }\\n\'', text.split("    elif wordcraft_settings:\n        # `craft::settings`", 1)[1].split("\n\n", 1)[0])
         # The runtime starts from the system's real mode and the saved language's fonts.
@@ -310,7 +310,7 @@ class TestAppCrashes(unittest.TestCase):
         self.assertIn('"&wordcraft_ui_egui::ui_fonts(wordcraft_lang()),",', install)
 
     def test_coiman_defaults_home_and_prefix(self):
-        text = (ROOT / "adapters" / "coimanide" / "shim" / "termux_shim.c").read_text()
+        text = (ROOT / "adapters" / "coiman-tablet" / "shim" / "termux_shim.c").read_text()
         # The C string literal escapes the quotes: "... export HOME=\"${HOME:-%s}\"\n".
         self.assertIn('export HOME=\\"${HOME:-', text)
         self.assertIn('export PREFIX=\\"${PREFIX:-', text)
@@ -319,19 +319,19 @@ class TestAppCrashes(unittest.TestCase):
         self.assertIn("mounts.tsv", text)
         self.assertIn("stat -c", text)
 
-        tools_rs = (ROOT / "adapters" / "coimanide" / "patches" / "android_termux.rs").read_text()
+        tools_rs = (ROOT / "adapters" / "coiman-tablet" / "patches" / "android_termux.rs").read_text()
         self.assertIn("pub fn probe_tool(", tools_rs)
         self.assertIn("translate_lsp_to_termux", tools_rs)
         self.assertIn("pub fn list_termux_dir(", tools_rs)
         self.assertIn("pub fn materialize_termux_folder(", tools_rs)
         self.assertIn("pub fn materialize_termux_file(", tools_rs)
 
-        adapter_lib = (ROOT / "adapters" / "coimanide" / "src" / "lib.rs").read_text()
+        adapter_lib = (ROOT / "adapters" / "coiman-tablet" / "src" / "lib.rs").read_text()
         self.assertIn("coiman_ide::hooks::set_file_picker", adapter_lib)
         self.assertIn("sync_termux_mounts", adapter_lib)
         self.assertIn("sync_mounts_async", adapter_lib)
 
-        prepare_sh = (ROOT / "adapters" / "coimanide" / "prepare.sh").read_text()
+        prepare_sh = (ROOT / "adapters" / "coiman-tablet" / "prepare.sh").read_text()
         self.assertIn("com.termux.documents", prepare_sh)
         self.assertIn("open_termux_explorer", prepare_sh)
         self.assertNotIn('set_title("termux:', prepare_sh)
@@ -640,6 +640,9 @@ class TestLauncherInstallJobs(unittest.TestCase):
         cls.bridge = (launcher / "src" / "bridge.rs").read_text()
         cls.catalog_rs = (launcher / "src" / "catalog.rs").read_text()
         cls.catalog_json = json.loads((launcher / "app-catalog.json").read_text())
+        cls.activity = (
+            launcher / "android" / "app" / "src" / "main" / "java" / "com" / "artcraft" / "launcher" / "ArtCraftLauncherActivity.java"
+        ).read_text()
         cls.updater = (
             launcher / "android" / "app" / "src" / "main" / "java" / "com" / "artcraft" / "launcher" / "Updater.java"
         ).read_text()
@@ -732,6 +735,72 @@ class TestLauncherInstallJobs(unittest.TestCase):
         # never be installed from the launcher.
         self.assertEqual(expected["procraft"], ("bearcraft-studios/procraft", "procraft-*-android-arm64.apk"))
         self.assertEqual(expected["capcraft"], ("bearcraft-studios/capcraft-android", "capcraft-android-*.apk"))
+
+    def test_install_receivers_register_before_the_session_commits(self):
+        # Posting the registration from the worker thread raced the installer's first status
+        # broadcast: a broadcast that arrives before its receiver exists is lost for good,
+        # so no confirmation prompt is ever shown and the bridge request only times out.
+        # All three install paths register synchronously, before committing the session.
+        app_session = _between(self.updater, "private void startAppInstall", "private void registerAppReceiver")
+        self.assertIn("registerAppReceiver();", app_session)
+        self.assertNotIn("main.post(this::registerAppReceiver)", app_session)
+        self.assertLess(app_session.index("registerAppReceiver();"), app_session.index("net.execute"))
+        for start, end in (
+            ("private void installApk(File apk", "void resumePendingInstalls"),
+            ("private void installLauncherApk", "private void registerReceiver"),
+        ):
+            region = _between(self.updater, start, end)
+            self.assertIn("registerReceiver();", region, start)
+            self.assertNotIn("main.post(this::registerReceiver)", region, start)
+
+    def test_can_request_installs_is_api_guarded(self):
+        # canRequestPackageInstalls() only exists on API 26+ (the launcher's minSdk is 24);
+        # calling it below that fails to link with an Error the poll loop's catch (Exception)
+        # cannot catch, killing installs before any prompt. Every call site goes through the
+        # guarded helper; the unguarded call survives only inside it.
+        self.assertIn("private boolean canRequestInstalls()", self.updater)
+        self.assertIn("Build.VERSION_CODES.O", self.updater)
+        self.assertEqual(self.updater.count("activity.getPackageManager().canRequestPackageInstalls()"), 1)
+
+    def test_a_stuck_pending_prompt_cannot_block_the_bridge(self):
+        # checkRequest refuses to process anything while a picker/uninstall request is
+        # pending; if its result is ever lost (recreation, killed prompt), every later
+        # request—installs included—would wait forever. onResume answers a leftover pending
+        # request from current state, after onActivityResult has had its chance to arrive.
+        resume = _between(self.activity, "protected void onResume()", "public void onWindowFocusChanged")
+        self.assertIn("pendingUninstallId != -1", resume)
+        self.assertIn("pendingId != -1", resume)
+        self.assertEqual(
+            self.activity.count('answer(new JSONObject().put("id", uninstallId).put("success", removed))'), 2
+        )
+
+    def test_install_path_logs_its_steps(self):
+        # The whole prompt chain (bridge request -> permission -> session -> status ->
+        # confirmation) must be diagnosable from logcat alone; a silent no-prompt failure
+        # is otherwise undebuggable from a bug report.
+        for marker in (
+            "installApkFile pkg=",
+            "install session starting",
+            "install session committed",
+            "install status received",
+            "install confirmation component=",
+        ):
+            self.assertIn(marker, self.updater)
+
+    def test_stored_confirmation_is_not_dispatched_twice(self):
+        # Re-dispatching the stored confirmation on every resume stacked a second prompt
+        # for the same session (confirming the top copy left the duplicate behind, so the
+        # prompt "appeared again" after a successful install). Only a confirmation whose
+        # foreground dispatch never happened (a background start silently BAL-blocked) is
+        # re-dispatched; every terminal status and every new confirmation resets the flag.
+        resume = _between(self.updater, "void resumePendingInstalls", "void installApkFile")
+        self.assertIn("!pendingConfirmationDispatched", resume)
+        self.assertIn("dispatchConfirmation(pendingConfirmation)", resume)
+        helper = _between(self.updater, "private void dispatchConfirmation", "private static Intent resolveConfirmationIntent")
+        self.assertIn("hasWindowFocus", helper)
+        self.assertIn("pendingConfirmationDispatched = true", helper)
+        self.assertGreaterEqual(self.updater.count("pendingConfirmationDispatched = false"), 5)
+        self.assertEqual(self.updater.count("pendingConfirmationDispatched = true"), 1)
 
 
 if __name__ == "__main__":

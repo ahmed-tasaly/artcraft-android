@@ -995,13 +995,48 @@ elif app == "wordcraft":
         fixed.append("crates/engine/src/cmd/para/format.rs (selection paragraph spacing toggle helpers)")
     if fix(
         "crates/engine/src/cmd/para.rs",
-        "use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog};\n"
         "pub use format::{cur as selection_para, fmt, indent, outdent};",
-        "use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog, toggle_space_after, toggle_space_before};\n"
         "pub use format::{cur as selection_para, fmt, indent, outdent, selection_has_space_after, selection_has_space_before};",
     ):
         fixed.append("crates/engine/src/cmd/para.rs (re-export selection spacing helpers)")
+    # Upstream added `cancel_line_spacing` so changing spacing in points clears inherited
+    # line-based spacing; keep that call after the selection-wide toggle. The old form is kept
+    # for older checkouts and the unit-test fixture.
     if fix(
+        "crates/engine/src/cmd/para.rs",
+        '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            let rp = cur(s);\n"
+        "            let has = rp.space_before > 0.0;\n"
+        "            fmt(s, &|p| {\n"
+        "                p.space_before = Some(if has { 0.0 } else { 12.0 });\n"
+        "                if rp.before_auto {\n"
+        "                    p.space_before_auto = Some(false);\n"
+        "                }\n"
+        "            })?;\n"
+        "            cancel_line_spacing(s, true, false)\n"
+        "        })\n"
+        '        .key("Mod+0"),\n'
+        '        CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            let rp = cur(s);\n"
+        "            let has = rp.space_after > 0.0;\n"
+        "            fmt(s, &|p| {\n"
+        "                p.space_after = Some(if has { 0.0 } else { 8.0 });\n"
+        "                if rp.after_auto {\n"
+        "                    p.space_after_auto = Some(false);\n"
+        "                }\n"
+        "            })?;\n"
+        "            cancel_line_spacing(s, false, true)\n"
+        "        }),",
+        '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            format::toggle_space_before(s)?;\n"
+        "            cancel_line_spacing(s, true, false)\n"
+        "        })\n"
+        '        .key("Mod+0"),\n'
+        '        CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
+        "            format::toggle_space_after(s)?;\n"
+        "            cancel_line_spacing(s, false, true)\n"
+        "        }),",
+    ) or fix(
         "crates/engine/src/cmd/para.rs",
         '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
         "            let rp = cur(s);\n"
@@ -1025,11 +1060,11 @@ elif app == "wordcraft":
         "            })\n"
         "        }),",
         '        CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
-        "            toggle_space_before(s)\n"
+        "            format::toggle_space_before(s)\n"
         "        })\n"
         '        .key("Mod+0"),\n'
         '        CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home \u203a Paragraph \u203a Line Spacing", |s, _| {\n'
-        "            toggle_space_after(s)\n"
+        "            format::toggle_space_after(s)\n"
         "        }),",
     ):
         fixed.append("crates/engine/src/cmd/para.rs (consistent multi-paragraph spacing toggles)")
@@ -2289,6 +2324,15 @@ elif app == "filmcraft":
         '    fn hardware(&self) -> Option<&\'static str> {\n'
         '        None\n'
         '    }\n' + _venc_methods,
+    ) or fix(
+        "crates/export/src/registry.rs",
+        '    fn id(&self) -> &\'static str {\n'
+        '        "software"\n'
+        '    }\n'
+        '}\n',
+        '    fn id(&self) -> &\'static str {\n'
+        '        "software"\n'
+        '    }\n' + _venc_methods,
     ):
         fixed.append("crates/export/src/registry.rs (VideoEncoder input_surface)")
 
@@ -3023,6 +3067,7 @@ elif app == "filmcraft":
         '    pub fn surface_caps(&self) -> filmcraft_render::plan::DeviceCaps {\n'
         '        filmcraft_render::plan::DeviceCaps {\n'
         '            adjust_side: self.surface_caps.load(std::sync::atomic::Ordering::Relaxed),\n'
+        '            ..filmcraft_render::plan::DeviceCaps::NONE\n'
         '        }\n'
         '    }\n\n'
         '    pub fn plan_frame(&self, t: filmcraft_time::Tick, sources: &dyn SourceProvider) -> filmcraft_render::plan::FramePlan {\n'
@@ -3567,7 +3612,7 @@ elif app == "notecraft":
     ):
         fixed.append("crates/ui-egui/src/app.rs (import .one/.onetoc2/.onepkg in open_path)")
 
-elif app == "coimanide":
+elif app in ("coiman-tablet", "coiman-mobile"):
     if fix(
         "crates/coiman-ide/src/app/shell/window.rs",
         "            match hovered {\n"
@@ -3616,7 +3661,8 @@ elif app == "coimanide":
 
     # Upstream now uses the egui fork's newer `LayoutJob.left_to_right` (every row flush
     # left). The builder's pinned fork rev expresses that with halign_min_is_start = false
-    # on the default left alignment.
+    # on the default left alignment. Tablet only: the mobile variant builds against the
+    # crates.io egui stack, which has no halign_min_is_start field.
     for rel, old, new in (
         (
             "crates/coiman-ide/src/ui/theme.rs",
@@ -3634,8 +3680,150 @@ elif app == "coimanide":
             "    let mut job = LayoutJob { halign_min_is_start: false, ..Default::default() };",
         ),
     ):
-        if fix(rel, old, new):
+        if app == "coiman-tablet" and fix(rel, old, new):
             fixed.append(f"{rel} (LayoutJob.left_to_right -> halign_min_is_start for the pinned egui fork)")
+
+    # Tablet only: upstream 0.11's phone_keys/app_window code targets the crates.io egui
+    # IMEOutput (Copy, fewer fields). The builder's pinned egui fork rev has a richer
+    # IMEOutput (owner/context_generation/reset_request/change_cause/surrounding_text, not
+    # Copy), so adapt: drop Copy from the Typing snapshot, clone on the way through
+    # ctx.output, and build the terminal IME descriptor via the fork's IMEOutput::new.
+    if app == "coiman-tablet":
+        if fix(
+            "crates/coiman-ide/src/app/shell/phone_keys.rs",
+            "#[derive(Clone, Copy)]\nstruct Typing {",
+            "#[derive(Clone)]\nstruct Typing {",
+        ):
+            fixed.append("crates/coiman-ide/src/app/shell/phone_keys.rs (Typing is Clone, not Copy, on the fork IMEOutput)")
+        if fix(
+            "crates/coiman-ide/src/app/shell/phone_keys.rs",
+            "        let mut typing = match (ctx.output(|o| o.ime), typing) {",
+            "        let mut typing = match (ctx.output(|o| o.ime.clone()), typing) {",
+        ):
+            fixed.append("crates/coiman-ide/src/app/shell/phone_keys.rs (clone IMEOutput out of ctx.output)")
+        if fix(
+            "crates/coiman-ide/src/app/shell/phone_keys.rs",
+            "        ctx.output_mut(|o| o.ime = Some(typing.asked));",
+            "        ctx.output_mut(|o| o.ime = Some(typing.asked.clone()));",
+        ):
+            fixed.append("crates/coiman-ide/src/app/shell/phone_keys.rs (clone asked back into ctx.output)")
+        if fix(
+            "crates/coiman-ide/src/app/views/app_window.rs",
+            "                o.ime = Some(egui::output::IMEOutput {\n"
+            "                    purpose: egui::IMEPurpose::Terminal,\n"
+            "                    rect: room,\n"
+            "                    cursor_rect: egui::Rect::from_min_size(room.center(), egui::vec2(1.0, 16.0)),\n"
+            "                    should_interrupt_composition: false,\n"
+            "                });",
+            "                o.ime = Some(egui::output::IMEOutput::new(\n"
+            "                    response.id,\n"
+            "                    1,\n"
+            "                    egui::IMEPurpose::Terminal,\n"
+            "                    room,\n"
+            "                    egui::Rect::from_min_size(room.center(), egui::vec2(1.0, 16.0)),\n"
+            "                ));",
+        ):
+            fixed.append("crates/coiman-ide/src/app/views/app_window.rs (IMEOutput::new for the fork IMEOutput fields)")
+
+elif app == "materialcraft":
+    # Idle cook loop: the retained-thumbnail rebuild below re-dirties the session whenever a
+    # pinned/visible port's cooked output is still flagged as a thumbnail. On the Android GL
+    # path those outputs never graduate to full pictures, so the cook worker re-ran forever at
+    # idle (~670% CPU on device). Ordinary edits still dirty and cook normally; only this
+    # self-retrigger is disabled on Android.
+    if fix(
+        "crates/ui-egui/src/cook.rs",
+        "    if !app.session.dirty\n"
+        "        && !app.cooker.suspended\n"
+        "        && !app.cooker.stopped_by_user\n"
+        "        && app.cooker.cancelled_preview_epoch != Some(app.session.cook_epoch)\n"
+        "        && app.session.cooked.preview_source.is_some()",
+        "    if !app.session.dirty\n"
+        "        && !cfg!(target_os = \"android\")\n"
+        "        && !app.cooker.suspended\n"
+        "        && !app.cooker.stopped_by_user\n"
+        "        && app.cooker.cancelled_preview_epoch != Some(app.session.cook_epoch)\n"
+        "        && app.session.cooked.preview_source.is_some()",
+    ):
+        fixed.append("crates/ui-egui/src/cook.rs (no idle thumbnail-rebuild cook loop on Android)")
+
+elif app == "texturecraft":
+    # TAA accumulation does not converge on the Android GL driver (and CPU compositing keeps
+    # the display pending), so the viewport repaints continuously at idle (~240% CPU even
+    # polled at 16ms = a full 60fps render loop). Poll accumulation/composite progress at
+    # 250ms on Android (it still converges and bakes update at that cadence); active painting
+    # strokes keep the tighter 16ms poll.
+    if fix(
+        "crates/ui-egui/src/viewport.rs",
+        "    if app.session.stroke_active() || accumulating {\n"
+        "        ui.ctx().request_repaint();\n"
+        "    }",
+        "    if app.session.stroke_active() {\n"
+        "        #[cfg(target_os = \"android\")]\n"
+        "        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));\n"
+        "        #[cfg(not(target_os = \"android\"))]\n"
+        "        ui.ctx().request_repaint();\n"
+        "    } else if accumulating {\n"
+        "        #[cfg(target_os = \"android\")]\n"
+        "        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));\n"
+        "        #[cfg(not(target_os = \"android\"))]\n"
+        "        ui.ctx().request_repaint();\n"
+        "    }",
+    ):
+        fixed.append("crates/ui-egui/src/viewport.rs (throttle accumulation repaint on Android)")
+    if fix(
+        "crates/ui-egui/src/viewport.rs",
+        "        if scene.compositor_changed || display_pending || composite_pending || bake_busy {\n"
+        "            ui.ctx().request_repaint();\n"
+        "        }",
+        "        if scene.compositor_changed || display_pending || composite_pending || bake_busy {\n"
+        "            #[cfg(target_os = \"android\")]\n"
+        "            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));\n"
+        "            #[cfg(not(target_os = \"android\"))]\n"
+        "            ui.ctx().request_repaint();\n"
+        "        }",
+    ):
+        fixed.append("crates/ui-egui/src/viewport.rs (throttle pending-composite repaint on Android)")
+    # The material warmup never completes on the Android GL driver (GPU cache stays empty),
+    # so its 16ms-minimum poll otherwise repaints a full frame (incl. CPU compositing) forever.
+    if fix(
+        "crates/ui-egui/src/viewport.rs",
+        "        if gpu.seam_padding_pending() {\n"
+        "            ui.ctx().request_repaint_after(SEAM_PADDING_POLL);\n"
+        "        }\n"
+        "        #[cfg(not(target_arch = \"wasm32\"))]\n"
+        "        let cache_poll = gpu.material_cache_poll_after();\n"
+        "        #[cfg(not(target_arch = \"wasm32\"))]\n"
+        "        if let Some(delay) = cache_poll {\n"
+        "            ui.ctx().request_repaint_after(delay);\n"
+        "        }",
+        "        if gpu.seam_padding_pending() {\n"
+        "            #[cfg(target_os = \"android\")]\n"
+        "            ui.ctx().request_repaint_after(SEAM_PADDING_POLL.max(std::time::Duration::from_millis(250)));\n"
+        "            #[cfg(not(target_os = \"android\"))]\n"
+        "            ui.ctx().request_repaint_after(SEAM_PADDING_POLL);\n"
+        "        }\n"
+        "        #[cfg(not(target_arch = \"wasm32\"))]\n"
+        "        let cache_poll = gpu.material_cache_poll_after();\n"
+        "        #[cfg(not(target_arch = \"wasm32\"))]\n"
+        "        if let Some(delay) = cache_poll {\n"
+        "            #[cfg(target_os = \"android\")]\n"
+        "            ui.ctx().request_repaint_after(delay.max(std::time::Duration::from_millis(250)));\n"
+        "            #[cfg(not(target_os = \"android\"))]\n"
+        "            ui.ctx().request_repaint_after(delay);\n"
+        "        }",
+    ):
+        fixed.append("crates/ui-egui/src/viewport.rs (clamp warmup/seam polls to 250ms on Android)")
+
+elif app == "subcraft":
+    # Android phones (<600 dpi) get the tighter 75% default UI size instead of the desktop 85%.
+    # Existing saves at the old default (95) migrate through upstream's own apply_ui_size path.
+    if fix(
+        "crates/ui/src/recovery.rs",
+        "pub const DEFAULT_UI_SIZE: u32 = 85;",
+        "#[cfg(target_os = \"android\")]\npub const DEFAULT_UI_SIZE: u32 = 75;\n#[cfg(not(target_os = \"android\"))]\npub const DEFAULT_UI_SIZE: u32 = 85;",
+    ):
+        fixed.append("crates/ui/src/recovery.rs (Android default UI size 75%)")
 
 elif app == "transit":
     if fix(

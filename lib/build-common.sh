@@ -36,7 +36,7 @@ App names:
   designcraft figcraft wordcraft soundcraft deckcraft cadcraft gridcraft
   subcraft solidcraft materialcraft texturecraft
   notecraft diagramcraft paintcraft bimcraft tracedraw picassosuite capsulecraft humanmotioncraft
-  rustgis earthcraft mapcraft prowave transit anicraft coimanide pcbcraft fieldcraft papercraft ferrite pixelcraft clothcraft
+  rustgis earthcraft mapcraft prowave transit anicraft coiman-tablet coiman-mobile pcbcraft clothcraft rscode fieldcraft papercraft ferrite pixelcraft
 
 Examples:
   bash build.sh -photocraft
@@ -138,7 +138,7 @@ if [[ -z "$RAW_APP" ]]; then
 fi
 [[ "$RAW_APP" == -* ]] || { echo "Use a leading hyphen, for example: bash build.sh -pdfcraft" >&2; usage; exit 2; }
 APP="${RAW_APP#-}"
-[[ "$APP" != -* && "$APP" =~ ^[a-z]+$ ]] || { echo "Invalid app name: $RAW_APP" >&2; usage; exit 2; }
+[[ "$APP" != -* && "$APP" =~ ^[a-z][a-z-]*[a-z]$ ]] || { echo "Invalid app name: $RAW_APP" >&2; usage; exit 2; }
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILDER_VERSION="0.7.45"
@@ -305,7 +305,7 @@ prepare_signing_key
 # 8. Build preparation
 say 6 "Building $TITLE ($MODE)..."
 mkdir -p "build/$APP/target" output logs
-export CARGO_TARGET_DIR="$ROOT/build/$APP/target"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/build/$APP/target}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="logs/$APP-$MODE-$STAMP.log"
 cd "$ANDROID_DIR"
